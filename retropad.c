@@ -14,6 +14,8 @@
 #define MAX_PATH_BUFFER 1024
 #define DEFAULT_WIDTH  640
 #define DEFAULT_HEIGHT 480
+#define AUTOSAVE_TIMER_ID   1
+#define AUTOSAVE_INTERVAL_MS 3000
 
 typedef struct AppState {
     HWND hwndMain;
@@ -25,6 +27,7 @@ typedef struct AppState {
     BOOL statusVisible;
     BOOL statusBeforeWrap;
     BOOL modified;
+    BOOL bufferDirty; // editor content changed since last autosave-buffer write
     TextEncoding encoding;
     FINDREPLACEW find;
     HWND hFindDlg;
@@ -37,6 +40,7 @@ typedef struct AppState {
 static AppState g_app = {0};
 static HINSTANCE g_hInst = NULL;
 static UINT g_findMsg = 0;
+static HBRUSH g_editBrush = NULL; // black background brush for the edit control
 
 static void UpdateTitle(HWND hwnd);
 static void CreateEditControl(HWND hwnd);
@@ -55,6 +59,9 @@ static void DoSelectFont(HWND hwnd);
 static void InsertTimeDate(HWND hwnd);
 static void HandleFindReplace(LPFINDREPLACE lpfr);
 static BOOL LoadDocumentFromPath(HWND hwnd, LPCWSTR path);
+static void WriteBuffer(void);
+static void DeleteBuffer(void);
+static BOOL RestoreBuffer(HWND hwnd);
 static INT_PTR CALLBACK GoToDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam);
 static INT_PTR CALLBACK AboutDlgProc(HWND dlg, UINT msg, WPARAM wParam, LPARAM lParam);
 
@@ -230,6 +237,20 @@ static void ApplyFontToEdit(HWND hwndEdit, HFONT font) {
     SendMessageW(hwndEdit, WM_SETFONT, (WPARAM)font, TRUE);
 }
 
+// Build the initial editor font from the system default, scaled ~10% larger.
+static void InitDefaultFont(void) {
+    if (g_app.hFont) {
+        return;
+    }
+    LOGFONTW lf = {0};
+    SystemParametersInfoW(SPI_GETICONTITLELOGFONT, sizeof(lf), &lf, 0);
+    lf.lfHeight = (lf.lfHeight * 11) / 10; // ~10% bigger (lfHeight is negative)
+    HFONT font = CreateFontIndirectW(&lf);
+    if (font) {
+        g_app.hFont = font;
+    }
+}
+
 static void CreateEditControl(HWND hwnd) {
     if (g_app.hwndEdit) {
         DestroyWindow(g_app.hwndEdit);
@@ -280,6 +301,139 @@ static void UpdateLayout(HWND hwnd) {
     }
 }
 
+// Autosave buffer: a single binary file under %LOCALAPPDATA%\retropad that holds
+// unsaved editor content plus its original path/encoding, so work survives a close
+// or crash and is restored on the next launch. Layout: enc(DWORD) pathLen(DWORD)
+// path[pathLen] textLen(DWORD) text[textLen] (path/text are WCHARs, no BOM).
+static BOOL GetBufferPath(WCHAR *out, DWORD cch) {
+    WCHAR base[MAX_PATH_BUFFER];
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", base, ARRAYSIZE(base));
+    if (n == 0 || n >= ARRAYSIZE(base)) {
+        return FALSE;
+    }
+
+    WCHAR dir[MAX_PATH_BUFFER];
+    if (FAILED(StringCchPrintfW(dir, ARRAYSIZE(dir), L"%s\\retropad", base))) {
+        return FALSE;
+    }
+    CreateDirectoryW(dir, NULL); // no-op if it already exists
+    return SUCCEEDED(StringCchPrintfW(out, cch, L"%s\\autosave.bin", dir));
+}
+
+static void WriteBuffer(void) {
+    if (!g_app.hwndEdit) {
+        return;
+    }
+    WCHAR path[MAX_PATH_BUFFER];
+    if (!GetBufferPath(path, ARRAYSIZE(path))) {
+        return;
+    }
+
+    WCHAR *text = NULL;
+    int len = 0;
+    if (!GetEditText(g_app.hwndEdit, &text, &len)) {
+        return;
+    }
+
+    HANDLE h = CreateFileW(path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h != INVALID_HANDLE_VALUE) {
+        DWORD written;
+        DWORD enc = (DWORD)g_app.encoding;
+        DWORD pathLen = (DWORD)wcslen(g_app.currentPath);
+        DWORD textLen = (DWORD)len;
+        WriteFile(h, &enc, sizeof(enc), &written, NULL);
+        WriteFile(h, &pathLen, sizeof(pathLen), &written, NULL);
+        if (pathLen) {
+            WriteFile(h, g_app.currentPath, pathLen * sizeof(WCHAR), &written, NULL);
+        }
+        WriteFile(h, &textLen, sizeof(textLen), &written, NULL);
+        if (textLen) {
+            WriteFile(h, text, textLen * sizeof(WCHAR), &written, NULL);
+        }
+        CloseHandle(h);
+        g_app.bufferDirty = FALSE;
+    }
+    HeapFree(GetProcessHeap(), 0, text);
+}
+
+static void DeleteBuffer(void) {
+    WCHAR path[MAX_PATH_BUFFER];
+    if (GetBufferPath(path, ARRAYSIZE(path))) {
+        DeleteFileW(path);
+    }
+    g_app.bufferDirty = FALSE;
+}
+
+static BOOL RestoreBuffer(HWND hwnd) {
+    WCHAR path[MAX_PATH_BUFFER];
+    if (!GetBufferPath(path, ARRAYSIZE(path))) {
+        return FALSE;
+    }
+
+    HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return FALSE;
+    }
+
+    LARGE_INTEGER fsize;
+    if (!GetFileSizeEx(h, &fsize)) {
+        CloseHandle(h);
+        return FALSE;
+    }
+
+    BOOL ok = FALSE;
+    DWORD read, enc = 0, pathLen = 0, textLen = 0;
+    WCHAR savedPath[MAX_PATH_BUFFER];
+    savedPath[0] = L'\0';
+
+    if (ReadFile(h, &enc, sizeof(enc), &read, NULL) && read == sizeof(enc) &&
+        ReadFile(h, &pathLen, sizeof(pathLen), &read, NULL) && read == sizeof(pathLen) &&
+        pathLen < ARRAYSIZE(savedPath)) {
+        BOOL headerOk = TRUE;
+        if (pathLen) {
+            if (ReadFile(h, savedPath, pathLen * sizeof(WCHAR), &read, NULL) && read == pathLen * sizeof(WCHAR)) {
+                savedPath[pathLen] = L'\0';
+            } else {
+                headerOk = FALSE;
+            }
+        }
+        // Bound the declared text length by the bytes actually left in the file, so a
+        // corrupt or hostile buffer can't force an integer-overflowed or absurdly large
+        // allocation/read. remain depends only on pathLen and the fixed header fields.
+        ULONGLONG consumed = sizeof(enc) + sizeof(pathLen) +
+                             (ULONGLONG)pathLen * sizeof(WCHAR) + sizeof(textLen);
+        ULONGLONG remain = ((ULONGLONG)fsize.QuadPart > consumed) ? (ULONGLONG)fsize.QuadPart - consumed : 0;
+        if (headerOk && ReadFile(h, &textLen, sizeof(textLen), &read, NULL) && read == sizeof(textLen) &&
+            (ULONGLONG)textLen * sizeof(WCHAR) <= remain) {
+            WCHAR *text = (WCHAR *)HeapAlloc(GetProcessHeap(), 0, ((size_t)textLen + 1) * sizeof(WCHAR));
+            if (text) {
+                BOOL textOk = TRUE;
+                if (textLen) {
+                    textOk = ReadFile(h, text, textLen * sizeof(WCHAR), &read, NULL) &&
+                             read == textLen * sizeof(WCHAR);
+                }
+                if (textOk) {
+                    text[textLen] = L'\0';
+                    SetWindowTextW(g_app.hwndEdit, text);
+                    StringCchCopyW(g_app.currentPath, ARRAYSIZE(g_app.currentPath), savedPath);
+                    g_app.encoding = (enc >= ENC_UTF8 && enc <= ENC_ANSI) ? (TextEncoding)enc : ENC_UTF8;
+                    SendMessageW(g_app.hwndEdit, EM_SETMODIFY, TRUE, 0);
+                    g_app.modified = TRUE;
+                    g_app.bufferDirty = FALSE;
+                    ok = TRUE;
+                }
+                HeapFree(GetProcessHeap(), 0, text);
+            }
+        }
+    }
+    CloseHandle(h);
+    if (ok) {
+        UpdateTitle(hwnd);
+        UpdateStatusBar(hwnd);
+    }
+    return ok;
+}
+
 static BOOL PromptSaveChanges(HWND hwnd) {
     if (!g_app.modified) return TRUE;
 
@@ -306,6 +460,7 @@ static BOOL LoadDocumentFromPath(HWND hwnd, LPCWSTR path) {
     g_app.encoding = enc;
     SendMessageW(g_app.hwndEdit, EM_SETMODIFY, FALSE, 0);
     g_app.modified = FALSE;
+    DeleteBuffer(); // freshly opened file has no pending unsaved work
     UpdateTitle(hwnd);
     UpdateStatusBar(hwnd);
     return TRUE;
@@ -346,6 +501,7 @@ static BOOL DoFileSave(HWND hwnd, BOOL saveAs) {
     if (ok) {
         SendMessageW(g_app.hwndEdit, EM_SETMODIFY, FALSE, 0);
         g_app.modified = FALSE;
+        DeleteBuffer(); // content is now persisted to its real file
         UpdateTitle(hwnd);
     }
     return ok;
@@ -358,6 +514,7 @@ static void DoFileNew(HWND hwnd) {
     g_app.encoding = ENC_UTF8;
     SendMessageW(g_app.hwndEdit, EM_SETMODIFY, FALSE, 0);
     g_app.modified = FALSE;
+    DeleteBuffer();
     UpdateTitle(hwnd);
     UpdateStatusBar(hwnd);
 }
@@ -708,16 +865,30 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_CREATE: {
         INITCOMMONCONTROLSEX icc = { sizeof(icc), ICC_BAR_CLASSES };
         InitCommonControlsEx(&icc);
+        InitDefaultFont();
         CreateEditControl(hwnd);
         ToggleStatusBar(hwnd, TRUE);
+        RestoreBuffer(hwnd); // reload any unsaved work from a previous session
         UpdateTitle(hwnd);
         UpdateStatusBar(hwnd);
         DragAcceptFiles(hwnd, TRUE);
+        SetTimer(hwnd, AUTOSAVE_TIMER_ID, AUTOSAVE_INTERVAL_MS, NULL);
         return 0;
     }
     case WM_SETFOCUS:
         if (g_app.hwndEdit) SetFocus(g_app.hwndEdit);
         return 0;
+    case WM_CTLCOLOREDIT:
+        if ((HWND)lParam == g_app.hwndEdit) {
+            HDC hdc = (HDC)wParam;
+            SetTextColor(hdc, RGB(255, 255, 255));
+            SetBkColor(hdc, RGB(0, 0, 0));
+            if (!g_editBrush) {
+                g_editBrush = CreateSolidBrush(RGB(0, 0, 0));
+            }
+            return (LRESULT)g_editBrush;
+        }
+        break;
     case WM_SIZE:
         UpdateLayout(hwnd);
         UpdateStatusBar(hwnd);
@@ -736,6 +907,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_COMMAND:
         if (HIWORD(wParam) == EN_CHANGE && (HWND)lParam == g_app.hwndEdit) {
             g_app.modified = (SendMessageW(g_app.hwndEdit, EM_GETMODIFY, 0, 0) != 0);
+            g_app.bufferDirty = TRUE; // any EN_CHANGE means content changed since last buffer write
             UpdateTitle(hwnd);
             UpdateStatusBar(hwnd);
             return 0;
@@ -748,12 +920,27 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     case WM_INITMENUPOPUP:
         UpdateMenuStates(hwnd);
         return 0;
-    case WM_CLOSE:
-        if (PromptSaveChanges(hwnd)) {
-            DestroyWindow(hwnd);
+    case WM_TIMER:
+        if (wParam == AUTOSAVE_TIMER_ID && g_app.modified && g_app.bufferDirty) {
+            WriteBuffer();
         }
         return 0;
+    case WM_CLOSE:
+        // No save prompt: persist unsaved work to the autosave buffer (restored on
+        // next launch), or clear a stale buffer when there's nothing pending.
+        if (g_app.modified) {
+            WriteBuffer();
+        } else {
+            DeleteBuffer();
+        }
+        DestroyWindow(hwnd);
+        return 0;
     case WM_DESTROY:
+        KillTimer(hwnd, AUTOSAVE_TIMER_ID);
+        if (g_editBrush) {
+            DeleteObject(g_editBrush);
+            g_editBrush = NULL;
+        }
         PostQuitMessage(0);
         return 0;
     }
